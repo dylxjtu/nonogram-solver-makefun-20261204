@@ -94,13 +94,102 @@ function buildLine(clue, n, base, stride) {
     if (emptyNext[s] >= 0) revEmpty[emptyNext[s]].push(s);
     if (fillNext[s] >= 0) revFill[fillNext[s]].push(s);
   }
+  // Word-level (4 x Uint32) versions of the bit masks for the fast line solver.
+  const toWords = (mask) => {
+    const w = new Uint32Array(4);
+    for (let s = 0; s < S; s++) if (((mask >> BigInt(s)) & 1n) === 1n) w[s >> 5] |= 1 << (s & 31);
+    return w;
+  };
+  const mFS = toWords(fillSrc), mZR = toWords(zeroRun | finBit), mBE = toWords(blockEnd), mACC = toWords(acceptMask);
+  // Static active-state lists per position, in the exact discovery order the
+  // dynamic DP passes produce when every transition is allowed. The weighted
+  // marginals DP on an all-unknown line and the min-cost DP (which always
+  // explores both transitions) traverse exactly these lists, so they can skip
+  // the stamp bookkeeping while preserving accumulation order bit for bit.
+  const fwdLists = [[0]];
+  {
+    const seen = new Uint8Array(S);
+    for (let i = 0; i < n; i++) {
+      const next = [];
+      for (const s of fwdLists[i]) {
+        const e = emptyNext[s];
+        if (e >= 0 && !seen[e]) { seen[e] = 1; next.push(e); }
+        const f = fillNext[s];
+        if (f >= 0 && !seen[f]) { seen[f] = 1; next.push(f); }
+      }
+      for (const s of next) seen[s] = 0;
+      fwdLists.push(next);
+    }
+  }
+  const bwdLists = new Array(n + 1);
+  {
+    const seen = new Uint8Array(S);
+    const last = [];
+    for (let s = 0; s < S; s++) if (accept[s]) last.push(s);
+    bwdLists[n] = last;
+    for (let i = n - 1; i >= 0; i--) {
+      const next = [];
+      for (const t of bwdLists[i + 1]) {
+        for (const s of revEmpty[t]) if (!seen[s]) { seen[s] = 1; next.push(s); }
+        for (const s of revFill[t]) if (!seen[s]) { seen[s] = 1; next.push(s); }
+      }
+      for (const s of next) seen[s] = 0;
+      bwdLists[i] = next;
+    }
+  }
+  const flatten = (lists) => {
+    const off = new Int32Array(n + 2);
+    let tot = 0;
+    for (let i = 0; i <= n; i++) { off[i] = tot; tot += lists[i].length; }
+    off[n + 1] = tot;
+    const flat = new Int16Array(tot);
+    for (let i = 0; i <= n; i++) flat.set(lists[i], off[i]);
+    return { off, flat };
+  };
+  const fwdA = flatten(fwdLists), bwdA = flatten(bwdLists);
+  const viable = new Uint8Array((n + 1) * S);
+  for (let i = 0; i <= n; i++) for (const s of bwdLists[i]) viable[i * S + s] = 1;
+  // Transposed forward transitions: for transition i -> i+1 and target state
+  // t, the predecessor states in fwdLists[i] order (kind 0 = empty step,
+  // 1 = fill step). Lets the forward DP passes compute each target directly
+  // while adding contributions in the same order the scatter form would.
+  const predOff = new Int32Array(n * S + 1);
+  const predCnt = new Int32Array(n * S);
+  const predListArr = [];
+  const predKindArr = [];
+  {
+    let off = 0;
+    for (let i = 0; i < n; i++) {
+      const byTarget = new Map();
+      for (const s of fwdLists[i]) {
+        const e = emptyNext[s];
+        if (e >= 0) { if (!byTarget.has(e)) byTarget.set(e, []); byTarget.get(e).push(s * 2); }
+        const f = fillNext[s];
+        if (f >= 0) { if (!byTarget.has(f)) byTarget.set(f, []); byTarget.get(f).push(s * 2 + 1); }
+      }
+      for (let t = 0; t < S; t++) {
+        predOff[i * S + t] = off;
+        const lst = byTarget.get(t);
+        if (lst) {
+          predCnt[i * S + t] = lst.length;
+          for (const v of lst) { predListArr.push(v >> 1); predKindArr.push(v & 1); off++; }
+        }
+      }
+    }
+    predOff[n * S] = off;
+  }
+  const predList = Int16Array.from(predListArr);
+  const predKind = Uint8Array.from(predKindArr);
   return {
     n, S, base, stride, emptyNext, fillNext, accept, revEmpty, revFill,
     fillSrc, zeroRun, blockEnd, acceptMask, finBit,
     zeroRunOrFin: zeroRun | finBit,
+    mFS, mZR, mBE, mACC,
+    fwdOff: fwdA.off, fwdList: fwdA.flat, bwdOff: bwdA.off, bwdList: bwdA.flat, viable,
+    predOff, predCnt, predList, predKind,
     costSolve: n * 16, costCount: n * S,
     cells: new Int8Array(n),
-    fwdB: new Array(n + 1).fill(0n), bwdB: new Array(n + 1).fill(0n),
+    fwdW: new Uint32Array((n + 1) * 4), bwdW: new Uint32Array((n + 1) * 4),
     fc: new Float64Array((n + 1) * S), bc: new Float64Array((n + 1) * S),
     fMin: new Float64Array((n + 1) * S), bMin: new Float64Array((n + 1) * S), lineCost: 0,
     gen: 0, fGen: new Int32Array((n + 1) * S), bGen: new Int32Array((n + 1) * S),
@@ -128,33 +217,67 @@ function lineSolve(L, grid) {
   return lineSolveCells(L, cells);
 }
 
+// Word-parallel exact line solve: same automaton transitions as a BigInt
+// bit-parallel pass, carried in 4 Uint32 words (S <= 106 states). Boolean
+// ops are exact, so forced sets and contradictions are identical.
 function lineSolveCells(L, cells) {
-  const { n, fwdB, bwdB, fillSrc, zeroRun, blockEnd, acceptMask, finBit, zeroRunOrFin } = L;
-  fwdB[0] = 1n;
+  const { n, fwdW, bwdW, mFS, mZR, mBE, mACC } = L;
+  const fs0 = mFS[0], fs1 = mFS[1], fs2 = mFS[2], fs3 = mFS[3];
+  const zr0 = mZR[0], zr1 = mZR[1], zr2 = mZR[2], zr3 = mZR[3];
+  const be0 = mBE[0], be1 = mBE[1], be2 = mBE[2], be3 = mBE[3];
+  fwdW[0] = 1; fwdW[1] = 0; fwdW[2] = 0; fwdW[3] = 0;
   for (let i = 0; i < n; i++) {
-    const cv = cells[i], cur = fwdB[i];
-    let nxt = 0n;
-    if (cv !== F) nxt |= (cur & zeroRun) | ((cur & blockEnd) << 1n) | (cur & finBit);
-    if (cv !== E) nxt |= (cur & fillSrc) << 1n;
-    if (nxt === 0n) return -1;
-    fwdB[i + 1] = nxt;
+    const cv = cells[i], o = i * 4;
+    const c0 = fwdW[o], c1 = fwdW[o + 1], c2 = fwdW[o + 2], c3 = fwdW[o + 3];
+    let n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    if (cv !== F) {
+      const b0 = c0 & be0, b1 = c1 & be1, b2 = c2 & be2, b3 = c3 & be3;
+      n0 = (c0 & zr0) | (b0 << 1);
+      n1 = (c1 & zr1) | (b1 << 1) | (b0 >>> 31);
+      n2 = (c2 & zr2) | (b2 << 1) | (b1 >>> 31);
+      n3 = (c3 & zr3) | (b3 << 1) | (b2 >>> 31);
+    }
+    if (cv !== E) {
+      const d0 = c0 & fs0, d1 = c1 & fs1, d2 = c2 & fs2, d3 = c3 & fs3;
+      n0 |= d0 << 1;
+      n1 |= (d1 << 1) | (d0 >>> 31);
+      n2 |= (d2 << 1) | (d1 >>> 31);
+      n3 |= (d3 << 1) | (d2 >>> 31);
+    }
+    if ((n0 | n1 | n2 | n3) === 0) return -1;
+    fwdW[o + 4] = n0; fwdW[o + 5] = n1; fwdW[o + 6] = n2; fwdW[o + 7] = n3;
   }
-  if ((fwdB[n] & acceptMask) === 0n) return -1;
-  bwdB[n] = acceptMask;
+  const no = n * 4;
+  if (((fwdW[no] & mACC[0]) | (fwdW[no + 1] & mACC[1]) | (fwdW[no + 2] & mACC[2]) | (fwdW[no + 3] & mACC[3])) === 0) return -1;
+  bwdW[no] = mACC[0]; bwdW[no + 1] = mACC[1]; bwdW[no + 2] = mACC[2]; bwdW[no + 3] = mACC[3];
   for (let i = n - 1; i >= 0; i--) {
-    const cv = cells[i], nxt = bwdB[i + 1];
-    let cur = 0n;
-    if (cv !== F) cur |= (nxt & zeroRun) | (((nxt & zeroRunOrFin) >> 1n) & blockEnd) | (nxt & finBit);
-    if (cv !== E) cur |= (nxt >> 1n) & fillSrc;
-    bwdB[i] = cur;
+    const cv = cells[i], o = i * 4;
+    const t0 = bwdW[o + 4], t1 = bwdW[o + 5], t2 = bwdW[o + 6], t3 = bwdW[o + 7];
+    let c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    if (cv !== F) {
+      const a0 = t0 & zr0, a1 = t1 & zr1, a2 = t2 & zr2, a3 = t3 & zr3;
+      c0 = a0 | (((a0 >>> 1) | (a1 << 31)) & be0);
+      c1 = a1 | (((a1 >>> 1) | (a2 << 31)) & be1);
+      c2 = a2 | (((a2 >>> 1) | (a3 << 31)) & be2);
+      c3 = a3 | ((a3 >>> 1) & be3);
+    }
+    if (cv !== E) {
+      c0 |= ((t0 >>> 1) | (t1 << 31)) & fs0;
+      c1 |= ((t1 >>> 1) | (t2 << 31)) & fs1;
+      c2 |= ((t2 >>> 1) | (t3 << 31)) & fs2;
+      c3 |= (t3 >>> 1) & fs3;
+    }
+    bwdW[o] = c0; bwdW[o + 1] = c1; bwdW[o + 2] = c2; bwdW[o + 3] = c3;
   }
   let fc = 0;
   for (let i = 0; i < n; i++) {
     if (cells[i] !== U) continue;
-    const nxt = bwdB[i + 1];
-    const shifted = nxt >> 1n;
-    const canF = (fwdB[i] & (shifted & fillSrc)) !== 0n;
-    const canE = (fwdB[i] & ((nxt & zeroRun) | (((nxt & zeroRunOrFin) >> 1n) & blockEnd) | (nxt & finBit))) !== 0n;
+    const o = i * 4;
+    const f0 = fwdW[o], f1 = fwdW[o + 1], f2 = fwdW[o + 2], f3 = fwdW[o + 3];
+    const t0 = bwdW[o + 4], t1 = bwdW[o + 5], t2 = bwdW[o + 6], t3 = bwdW[o + 7];
+    const canF = ((f0 & (((t0 >>> 1) | (t1 << 31)) & fs0)) | (f1 & (((t1 >>> 1) | (t2 << 31)) & fs1)) | (f2 & (((t2 >>> 1) | (t3 << 31)) & fs2)) | (f3 & ((t3 >>> 1) & fs3))) !== 0;
+    const a0 = t0 & zr0, a1 = t1 & zr1, a2 = t2 & zr2, a3 = t3 & zr3;
+    const canE = ((f0 & (a0 | (((a0 >>> 1) | (a1 << 31)) & be0))) | (f1 & (a1 | (((a1 >>> 1) | (a2 << 31)) & be1))) | (f2 & (a2 | (((a2 >>> 1) | (a3 << 31)) & be2))) | (f3 & (a3 | ((a3 >>> 1) & be3)))) !== 0;
     if (canF && !canE) { L.forcedPos[fc] = i; L.forcedVal[fc] = F; fc++; }
     else if (canE && !canF) { L.forcedPos[fc] = i; L.forcedVal[fc] = E; fc++; }
     else if (!canF && !canE) return -1;
@@ -163,64 +286,73 @@ function lineSolveCells(L, cells) {
 }
 
 // Number of completions of a line given fixed cells, with early exit above cap.
-// Requires lineSolveCells to have run (fwdB/bwdB valid); counts only viable paths,
+// Requires lineSolveCells to have run (fwdW/bwdW valid); counts only viable paths,
 // so the running total lower-bounds the final count and can stop once above cap.
 function lineCountCompletions(L, cells, cap) {
-  const { n, S, emptyNext, fillNext, bwdB, fc } = L;
+  const { n, S, emptyNext, fillNext, bwdW, fc } = L;
   fc.fill(0, 0, S);
   fc[0] = 1;
-  let act = [0];
+  let act = L.actA, nxt = L.actB;
+  act[0] = 0;
+  let actN = 1;
   for (let i = 0; i < n; i++) {
     const b0 = i * S, b1 = (i + 1) * S, cv = cells[i];
-    const nxtMask = bwdB[i + 1];
-    const nxt = [];
+    const wo = (i + 1) * 4;
+    const w0 = bwdW[wo], w1 = bwdW[wo + 1], w2 = bwdW[wo + 2], w3 = bwdW[wo + 3];
+    let nxtN = 0;
     let sum = 0;
-    for (const s of act) {
+    for (let ai = 0; ai < actN; ai++) {
+      const s = act[ai];
       const v = fc[b0 + s];
       if (cv !== F) {
         const e = emptyNext[s];
-        if (e >= 0 && ((nxtMask >> BigInt(e)) & 1n) === 1n) {
-          if (fc[b1 + e] === 0) nxt.push(e);
+        if (e >= 0 && (((e < 32 ? w0 : e < 64 ? w1 : e < 96 ? w2 : w3) >>> (e & 31)) & 1) === 1) {
+          if (fc[b1 + e] === 0) nxt[nxtN++] = e;
           fc[b1 + e] += v; sum += v;
         }
       }
       if (cv !== E) {
         const f = fillNext[s];
-        if (f >= 0 && ((nxtMask >> BigInt(f)) & 1n) === 1n) {
-          if (fc[b1 + f] === 0) nxt.push(f);
+        if (f >= 0 && (((f < 32 ? w0 : f < 64 ? w1 : f < 96 ? w2 : w3) >>> (f & 31)) & 1) === 1) {
+          if (fc[b1 + f] === 0) nxt[nxtN++] = f;
           fc[b1 + f] += v; sum += v;
         }
       }
     }
     if (sum > cap) return sum;
-    if (!nxt.length) return 0;
-    act = nxt;
+    if (!nxtN) return 0;
+    const tmp = act; act = nxt; nxt = tmp; actN = nxtN;
   }
   let total = 0;
   const nb = n * S;
-  for (const s of act) if (L.accept[s]) total += fc[nb + s];
+  for (let ai = 0; ai < actN; ai++) { const s = act[ai]; if (L.accept[s]) total += fc[nb + s]; }
   return total;
 }
 
 // Enumerate up to maxK completions (arrays of cell values) of a line, preferring
-// phase agreement. Requires lineSolveCells to have run (fwdB/bwdB valid, feasible).
+// phase agreement. Requires lineSolveCells to have run (fwdW/bwdW valid, feasible).
 function enumerateCompletions(L, cells, maxK, phaseAt) {
-  const { n, emptyNext, fillNext, bwdB } = L;
+  const { n, emptyNext, fillNext, bwdW } = L;
   const out = [];
   const cur = new Int8Array(n);
   const dfs = (pos, s) => {
     if (out.length >= maxK) return;
     if (pos === n) { out.push(Int8Array.from(cur)); return; }
     const cv = cells[pos];
-    const order = cv !== U ? [cv] : (phaseAt(pos) === F ? [F, E] : [E, F]);
-    for (const v of order) {
-      const s2 = v === F ? fillNext[s] : emptyNext[s];
-      if (s2 < 0) continue;
-      if (((bwdB[pos + 1] >> BigInt(s2)) & 1n) === 0n) continue;
-      cur[pos] = v;
-      dfs(pos + 1, s2);
-      if (out.length >= maxK) return;
+    const wo = (pos + 1) * 4;
+    const w0 = bwdW[wo], w1 = bwdW[wo + 1], w2 = bwdW[wo + 2], w3 = bwdW[wo + 3];
+    const viable = (s2) => (((s2 < 32 ? w0 : s2 < 64 ? w1 : s2 < 96 ? w2 : w3) >>> (s2 & 31)) & 1) === 1;
+    if (cv !== U) {
+      const s2 = cv === F ? fillNext[s] : emptyNext[s];
+      if (s2 >= 0 && viable(s2)) { cur[pos] = cv; dfs(pos + 1, s2); }
+      return;
     }
+    const first = phaseAt(pos) === F ? F : E;
+    const second = first === F ? E : F;
+    let s2 = first === F ? fillNext[s] : emptyNext[s];
+    if (s2 >= 0 && viable(s2)) { cur[pos] = first; dfs(pos + 1, s2); if (out.length >= maxK) return; }
+    s2 = second === F ? fillNext[s] : emptyNext[s];
+    if (s2 >= 0 && viable(s2)) { cur[pos] = second; dfs(pos + 1, s2); }
   };
   dfs(0, 0);
   return out;
@@ -230,6 +362,61 @@ function enumerateCompletions(L, cells, maxK, phaseAt) {
 // Fills L.marg with posterior P(filled) per cell. Returns total weight (0 = infeasible).
 function lineWeightedMarginals(L, grid) {
   const { n, S, base, stride, emptyNext, fillNext, accept, fc, bc, marg, wF, fGen, bGen, actA, actB, stamp } = L;
+  // Fast path for a line with no fixed cells (the RBP / root-belief case):
+  // traverse the precomputed static active lists. The lists replicate the
+  // dynamic discovery order, so every floating-point accumulation happens in
+  // the same order as the general path below and results are identical.
+  {
+    let hasFixed = false;
+    for (let i = 0; i < n; i++) if (grid[base + i * stride] !== U) { hasFixed = true; break; }
+    if (!hasFixed) {
+      const gen = ++L.gen;
+      const { fwdOff, fwdList, bwdOff, bwdList, predOff, predCnt, predList, predKind } = L;
+      fc[0] = 1; fGen[0] = gen;
+      for (let i = 0; i < n; i++) {
+        const b0 = i * S, b1 = (i + 1) * S, w = wF[i], wm = 1 - w;
+        const po = i * S;
+        for (let ai = fwdOff[i + 1]; ai < fwdOff[i + 2]; ai++) {
+          const t = fwdList[ai];
+          let sum = 0;
+          const p0 = predOff[po + t], pc = predCnt[po + t];
+          for (let pi = 0; pi < pc; pi++) sum += fc[b0 + predList[p0 + pi]] * (predKind[p0 + pi] ? w : wm);
+          fc[b1 + t] = sum;
+          fGen[b1 + t] = gen;
+        }
+      }
+      const nb = n * S;
+      bc.fill(0, nb, nb + S);
+      for (let ai = bwdOff[n]; ai < bwdOff[n + 1]; ai++) { const s = bwdList[ai]; bc[nb + s] = 1; bGen[nb + s] = gen; }
+      // Backward pass; the marginal numerator for cell i is accumulated in
+      // the same iteration (fc[i] and bc[i+1] are both ready), in the same
+      // order as a separate marginal loop would use. Numerators go to a
+      // scratch buffer first: on total <= 0 the original code returns 0
+      // without touching marg, and callers may read the stale marg.
+      const fsumBuf = L.dpBuf;
+      for (let i = n - 1; i >= 0; i--) {
+        const b0 = i * S, b1 = (i + 1) * S, w = wF[i], wm = 1 - w;
+        let fsum = 0;
+        for (let ai = fwdOff[i]; ai < fwdOff[i + 1]; ai++) {
+          const s = fwdList[ai];
+          const f = fillNext[s];
+          if (f >= 0 && bGen[b1 + f] === gen) fsum += fc[b0 + s] * w * bc[b1 + f];
+        }
+        fsumBuf[i] = fsum;
+        bc.fill(0, b0, b0 + S);
+        for (let ai = bwdOff[i]; ai < bwdOff[i + 1]; ai++) {
+          const s = bwdList[ai];
+          const e = emptyNext[s], f = fillNext[s];
+          bc[b0 + s] = (e >= 0 ? wm * bc[b1 + e] : 0) + (f >= 0 ? w * bc[b1 + f] : 0);
+          bGen[b0 + s] = gen;
+        }
+      }
+      const total = bGen[0] === gen ? bc[0] : 0;
+      if (total <= 0) return 0;
+      for (let i = 0; i < n; i++) marg[i] = fsumBuf[i] / total;
+      return total;
+    }
+  }
   const gen = ++L.gen;
   // forward weighted counts over active states
   fc[0] = 1; fGen[0] = gen;
@@ -309,24 +496,27 @@ function lineWeightedMarginals(L, grid) {
 
 // Unweighted completion count (for exact branching). Leaves bc filled for enumeration.
 function lineCount(L, grid) {
-  const { n, S, base, stride, emptyNext, fillNext, accept, bc } = L;
+  // Only backward-viable states can have a nonzero count; computing just
+  // those (and treating the rest as 0) yields identical counts.
+  const { n, S, base, stride, emptyNext, fillNext, accept, bc, bwdOff, bwdList, viable } = L;
   const nb = n * S;
-  for (let s = 0; s < S; s++) bc[nb + s] = accept[s] ? 1 : 0;
+  for (let ai = bwdOff[n]; ai < bwdOff[n + 1]; ai++) { const s = bwdList[ai]; bc[nb + s] = accept[s] ? 1 : 0; }
   for (let i = n - 1; i >= 0; i--) {
     const b0 = i * S, b1 = (i + 1) * S, cv = grid[base + i * stride];
     const allowE = cv !== F, allowF = cv !== E;
-    for (let s = 0; s < S; s++) {
+    for (let ai = bwdOff[i]; ai < bwdOff[i + 1]; ai++) {
+      const s = bwdList[ai];
       let v = 0;
-      if (allowE) { const e = emptyNext[s]; if (e >= 0) v += bc[b1 + e]; }
-      if (allowF) { const f = fillNext[s]; if (f >= 0) v += bc[b1 + f]; }
+      if (allowE) { const e = emptyNext[s]; if (e >= 0 && viable[b1 + e]) v += bc[b1 + e]; }
+      if (allowF) { const f = fillNext[s]; if (f >= 0 && viable[b1 + f]) v += bc[b1 + f]; }
       bc[b0 + s] = v;
     }
   }
-  return bc[0];
+  return viable[0] ? bc[0] : 0;
 }
 
 function lineCompletions(L, grid, cap) {
-  const { n, S, base, stride, emptyNext, fillNext, bc } = L;
+  const { n, S, base, stride, emptyNext, fillNext, bc, viable } = L;
   const out = [];
   const vals = new Int8Array(n);
   const rec = (i, s) => {
@@ -334,8 +524,8 @@ function lineCompletions(L, grid, cap) {
     if (i === n) { out.push(vals.slice()); return; }
     const b1 = (i + 1) * S, cv = grid[base + i * stride];
     const e = emptyNext[s], f = fillNext[s];
-    const cE = cv !== F && e >= 0 ? bc[b1 + e] : 0;
-    const cF = cv !== E && f >= 0 ? bc[b1 + f] : 0;
+    const cE = cv !== F && e >= 0 && viable[b1 + e] ? bc[b1 + e] : 0;
+    const cF = cv !== E && f >= 0 && viable[b1 + f] ? bc[b1 + f] : 0;
     if (cF >= cE) {
       if (cF > 0) { vals[i] = F; rec(i + 1, f); }
       if (cE > 0) { vals[i] = E; rec(i + 1, e); }
@@ -352,65 +542,43 @@ function lineCompletions(L, grid, cap) {
 // Min-Hamming DP: L.lineCost = min flips needed to make this line satisfy its clue.
 // Fills fMin/bMin so costWithCell can price a flip anywhere in the line.
 function lineMinCost(L, grid) {
-  const { n, S, base, stride, emptyNext, fillNext, accept, fMin, bMin, fGen, bGen, actA, actB, stamp } = L;
+  // Both transitions are always explored, so the active sets are exactly the
+  // precomputed static lists; min-relaxation is order-free, hence identical
+  // fMin/bMin values without stamp bookkeeping.
+  const { n, S, base, stride, emptyNext, fillNext, fMin, bMin, fGen, bGen, fwdOff, fwdList, bwdOff, bwdList, predOff, predCnt, predList, predKind } = L;
   const gen = ++L.gen;
   fMin[0] = 0; fGen[0] = gen;
-  let act = actA, nxt = actB, actN = 1;
-  act[0] = 0;
-  const actBuf = L.actBuf, actOff = L.actOff;
-  actOff[0] = 0;
-  actBuf[0] = 0;
-  actOff[1] = 1;
   for (let i = 0; i < n; i++) {
     const b0 = i * S, b1 = (i + 1) * S, cv = grid[base + i * stride];
     const cE = cv === F ? 1 : 0, cF = cv === E ? 1 : 0;
-    let nxtN = 0;
-    L.stampVal++;
-    for (let ai = 0; ai < actN; ai++) {
-      const s = act[ai];
-      const v = fMin[b0 + s];
-      const e = emptyNext[s];
-      if (e >= 0) {
-        const nv = v + cE;
-        if (stamp[e] !== L.stampVal) { stamp[e] = L.stampVal; nxt[nxtN++] = e; fMin[b1 + e] = nv; fGen[b1 + e] = gen; }
-        else if (nv < fMin[b1 + e]) fMin[b1 + e] = nv;
+    const po = i * S;
+    for (let ai = fwdOff[i + 1]; ai < fwdOff[i + 2]; ai++) {
+      const t = fwdList[ai];
+      let best = Infinity;
+      const p0 = predOff[po + t], pc = predCnt[po + t];
+      for (let pi = 0; pi < pc; pi++) {
+        const nv = fMin[b0 + predList[p0 + pi]] + (predKind[p0 + pi] ? cF : cE);
+        if (nv < best) best = nv;
       }
-      const f = fillNext[s];
-      if (f >= 0) {
-        const nv = v + cF;
-        if (stamp[f] !== L.stampVal) { stamp[f] = L.stampVal; nxt[nxtN++] = f; fMin[b1 + f] = nv; fGen[b1 + f] = gen; }
-        else if (nv < fMin[b1 + f]) fMin[b1 + f] = nv;
-      }
+      fMin[b1 + t] = best;
+      fGen[b1 + t] = gen;
     }
-    const tmp = act; act = nxt; nxt = tmp; actN = nxtN;
   }
   const nb = n * S;
-  let bAct = actA, bNxt = actB, bActN = 0;
-  for (let s = 0; s < S; s++) if (accept[s]) { bMin[nb + s] = 0; bGen[nb + s] = gen; bAct[bActN++] = s; }
+  bMin.fill(Infinity, nb, nb + S);
+  for (let ai = bwdOff[n]; ai < bwdOff[n + 1]; ai++) { const s = bwdList[ai]; bMin[nb + s] = 0; bGen[nb + s] = gen; }
   for (let i = n - 1; i >= 0; i--) {
     const b0 = i * S, b1 = (i + 1) * S, cv = grid[base + i * stride];
     const cE = cv === F ? 1 : 0, cF = cv === E ? 1 : 0;
-    let bNxtN = 0;
-    L.stampVal++;
-    for (let ai = 0; ai < bActN; ai++) {
-      const t = bAct[ai];
-      const bv = bMin[b1 + t];
-      const pe = L.revEmpty[t];
-      for (let pi = 0; pi < pe.length; pi++) {
-        const s = pe[pi];
-        const nv = cE + bv;
-        if (stamp[s] !== L.stampVal) { stamp[s] = L.stampVal; bNxt[bNxtN++] = s; bMin[b0 + s] = nv; bGen[b0 + s] = gen; }
-        else if (nv < bMin[b0 + s]) bMin[b0 + s] = nv;
-      }
-      const pf = L.revFill[t];
-      for (let pi = 0; pi < pf.length; pi++) {
-        const s = pf[pi];
-        const nv = cF + bv;
-        if (stamp[s] !== L.stampVal) { stamp[s] = L.stampVal; bNxt[bNxtN++] = s; bMin[b0 + s] = nv; bGen[b0 + s] = gen; }
-        else if (nv < bMin[b0 + s]) bMin[b0 + s] = nv;
-      }
+    bMin.fill(Infinity, b0, b0 + S);
+    for (let ai = bwdOff[i]; ai < bwdOff[i + 1]; ai++) {
+      const s = bwdList[ai];
+      const e = emptyNext[s], f = fillNext[s];
+      const vE = e >= 0 ? cE + bMin[b1 + e] : Infinity;
+      const vF = f >= 0 ? cF + bMin[b1 + f] : Infinity;
+      bMin[b0 + s] = vE < vF ? vE : vF;
+      bGen[b0 + s] = gen;
     }
-    const tmp = bAct; bAct = bNxt; bNxt = tmp; bActN = bNxtN;
   }
   L.lineCost = bGen[0] === gen ? bMin[0] : 0;
   return L.lineCost;
@@ -418,13 +586,14 @@ function lineMinCost(L, grid) {
 
 // Min Hamming distance to a valid completion with cell i fixed to v (vs current grid).
 function costWithCell(L, grid, i, v) {
-  const { S, base, stride, emptyNext, fillNext, fMin, bMin, fGen, bGen } = L;
+  const { S, base, stride, emptyNext, fillNext, fMin, bMin, fGen, bGen, fwdOff, fwdList } = L;
   const gen = L.gen;
   const b0 = i * S, b1 = (i + 1) * S;
   const cv = grid[base + i * stride];
   const c = v === F ? (cv === E ? 1 : 0) : (cv === F ? 1 : 0);
   let best = 1e9;
-  for (let s = 0; s < S; s++) {
+  for (let ai = fwdOff[i]; ai < fwdOff[i + 1]; ai++) {
+    const s = fwdList[ai];
     if (fGen[b0 + s] !== gen) continue;
     const nx = v === F ? fillNext[s] : emptyNext[s];
     if (nx < 0 || bGen[b1 + nx] !== gen) continue;
@@ -1782,8 +1951,12 @@ function gridText(p, grid) {
 }
 
 // Total deterministic work budget for the whole set (line-DP cost units).
-// Calibrated so the set finishes well inside the 60 s wall even on a slower sandbox CPU.
-const TOTAL_WORK = 1000000000;
+// Calibrated after the runtime-hardening pass (see REPORT.md): at 1.35e9 the
+// worst local wall time over the practice set plus six generated sets is
+// ~16 s, i.e. ~40 s at the sandbox's measured ~2.5x slowdown, inside the
+// 60 s wall with margin; higher budgets bought at most one extra solve per
+// several sets while pushing the worst set past 16 s locally.
+const TOTAL_WORK = 1350000000;
 
 const ids = readdirSync(I).sort();
 const puzzles = ids.map((id) => {
